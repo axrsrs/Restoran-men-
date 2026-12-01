@@ -3048,6 +3048,22 @@ async function dbPut(store, obj) {
   return saved.id;
 }
 
+/* v51: toplu durum — aynı durum tek istekte kaydedilir (tek kayıt işlemi → Teklif'e tek ve eksiksiz özet, daha az trafik) */
+async function v51DurumToplu(ids, status) {
+  if (!STATUS_LIST.includes(status) || status === "SSH") throw new Error("Geçersiz durum.");
+  const safeIds = Array.from(new Set((ids || []).map((id) => sanitizeNumber(id, { min: 1, max: 100000000, integer: true })).filter(Boolean)));
+  let n = 0;
+  for (let i = 0; i < safeIds.length; i += 200) {
+    await throttleApi();
+    const { data, error } = await supa.from(TABLES.orders).update({ status }).in("id", safeIds.slice(i, i + 200)).select(STORE_COLUMNS.orders);
+    if (error) dbFail("toplu durum", error);
+    liveSend("orders", "UPDATE", data || []);
+    upsertLocalStore("orders", (data || []).map((r) => fromRow("orders", r)));
+    n += (data || []).length;
+  }
+  return n;
+}
+
 // Toplu teslim işleminde tek HTTP isteği kullanılır.
 // Mevcut tekli CRUD davranışına dokunulmaz; yalnızca toplu teslim hızlandırılır.
 
@@ -5180,6 +5196,25 @@ function pushOrderDraftItem(item) {
   showToast(`${orderDraftItems.length}. sipariş kalemi eklendi.`);
 }
 
+/* v52: sipariş kaydında müşteri kartı (telefon / adres) ayrı yazılır. Kart yazılamazsa (ör. PRONTO Teklif'e bağlı kart)
+   sipariş yine kaydedilir, uyarı döner; ekrandaki kart yalnız sunucu kabul ederse değişir. */
+async function v52MusteriYaz(ad, tel, adres) {
+  const kayit = allCustomers.find((c) => normName(c.name) === normName(ad));
+  try {
+    if (kayit) {
+      if (kayit.phone === tel && kayit.address === adres) return "";
+      await dbPut("customers", { ...kayit, phone: tel, address: adres });
+    } else {
+      await dbAdd("customers", { name: ad, phone: tel, address: adres, email: "", taxNo: "", notes: "" });
+    }
+    return "";
+  } catch (e) {
+    return /PRONTO Teklif/i.test(String(e && e.message || ""))
+      ? "Müşterinin telefon / adresi PRONTO Teklif'ten değiştirilir; müşteri kartı değişmedi."
+      : "Müşteri kartı güncellenemedi; sipariş kaydedildi.";
+  }
+}
+
 async function saveOrderDraftBatch() {
   if(!orderDraftItems.length){ showToast("Önce en az bir sipariş kalemi ekleyin."); return; }
   if(orderSaveInProgress) return;
@@ -5200,18 +5235,10 @@ async function performSaveOrderDraftBatch(items) {
   const saveBtn=document.getElementById("orderSaveBtn");
   if(saveBtn){saveBtn.disabled=true;saveBtn.textContent="Kaydediliyor...";}
   closeConfirmModal();
+  let kaydedilen=0, fotoHata=0, musteriUyari="";
   try {
     const first=items[0];
-    const existingCustomerRecord=allCustomers.find(c=>normName(c.name)===normName(first.customer));
-    if(existingCustomerRecord){
-      if(existingCustomerRecord.phone!==first.phone || existingCustomerRecord.address!==first.address){
-        existingCustomerRecord.phone=first.phone; existingCustomerRecord.address=first.address;
-        await dbPut("customers",existingCustomerRecord); upsertLocalStore("customers",existingCustomerRecord);
-      }
-    } else {
-      const newCustomer={name:first.customer,phone:first.phone,address:first.address,email:"",taxNo:"",notes:""};
-      const newId=await dbAdd("customers",newCustomer); newCustomer.id=newId; upsertLocalStore("customers",newCustomer);
-    }
+    musteriUyari=await v52MusteriYaz(first.customer, first.phone, first.address);
     for(const item of items){
       const pricingMeta={salePrice:Number(item.salePrice)||0,currency:"TRY",rate:1,vatIncluded:false,vatRate:Number(item.vatRate)||0,purchasePrice:Number(item.purchasePrice)||0};
       const order={
@@ -5223,7 +5250,11 @@ async function performSaveOrderDraftBatch(items) {
       };
       order.createdAt=new Date().toISOString();
       order.id=await dbAdd("orders",order);
-      if(item.photoBlob) await uploadOrderPhoto(order.id,item.photoBlob);
+      // v52: kaydedilen kalem taslaktan hemen çıkar; sonraki kalemde hata olursa tekrar denemede yeniden açılmaz
+      kaydedilen++;
+      orderDraftItems=orderDraftItems.filter(x=>x!==item);
+      if(item.photoPreviewUrl){ try{ URL.revokeObjectURL(item.photoPreviewUrl); }catch(_){} }
+      if(item.photoBlob){ try{ await uploadOrderPhoto(order.id,item.photoBlob); }catch(fe){ fotoHata++; console.warn("Sipariş fotoğrafı yüklenemedi:",fe); } }
     }
     revokeDraftPhotoUrls();
     orderDraftItems=[]; selectedOrderDraftIndex=-1;
@@ -5232,10 +5263,13 @@ async function performSaveOrderDraftBatch(items) {
     orderFormDirty=false;
     closeAllModals();
     renderOrdersView();
-    showToast(`${items.length} sipariş kalemi kaydedildi.`);
+    showToast(`${items.length} sipariş kalemi kaydedildi.`+(fotoHata?` ${fotoHata} fotoğraf yüklenemedi; siparişin detayından tekrar ekleyin.`:"")+(musteriUyari?" "+musteriUyari:""));
   } catch(e){
     console.error("Toplu sipariş kaydetme hatası:",e);
-    showToast("Siparişler kaydedilemedi. Veritabanı bağlantısını kontrol et.");
+    selectedOrderDraftIndex=-1;
+    renderOrderDraftItems();
+    if(kaydedilen){ renderOrdersView(); showToast(`${kaydedilen} kalem kaydedildi, ${items.length-kaydedilen} kalem kaydedilemedi. Listede kalanları tekrar kaydedin (kaydedilenler yeniden açılmaz).`); }
+    else showToast("Siparişler kaydedilemedi. Veritabanı bağlantısını kontrol et.");
   } finally {
     orderSaveInProgress=false;
     if(saveBtn){saveBtn.disabled=false;saveBtn.textContent="Siparişleri Kaydet";}
@@ -5363,7 +5397,14 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
     }
   }
 
-  if (orderSaveInProgress) return;
+  // v53: durum burada "Teslim Edildi" / "İptal" yapılınca tek tıkla değiştirmedeki sorular aynen sorulur
+  const v53Eski = oldOrder ? oldOrder.status : null;
+  if (oldOrder && v53Eski !== order.status && (order.status === "Teslim Edildi" || order.status === "İptal")) {
+    if (orderSaveInProgress) return;
+    if (!(await v32KisiSor(`Durum: ${order.status}`))) return;
+    if (order.status === "Teslim Edildi" && !(await v32OdemeOnay(oldOrder))) return;
+  }
+
   if (orderSaveInProgress) return;
   orderSaveInProgress = true;
   const saveBtn = document.getElementById("orderSaveBtn");
@@ -5373,31 +5414,17 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
   // Böylece orders tablosuna yeni kolon eklemeden mevcut veri yapısı korunur.
   const customerPhone = phone;
   const customerAddress = sanitizeText(document.getElementById("f_customerAddress").value, MAX_NOTE_LEN);
-  const existingCustomerRecord = allCustomers.find((c) => normName(c.name) === normName(order.customer));
-  if (existingCustomerRecord) {
-    const customerChanged = existingCustomerRecord.phone !== customerPhone || existingCustomerRecord.address !== customerAddress;
-    if (customerChanged) {
-      existingCustomerRecord.phone = customerPhone;
-      existingCustomerRecord.address = customerAddress;
-      await dbPut("customers", existingCustomerRecord);
-      upsertLocalStore("customers", existingCustomerRecord);
-    }
-  } else {
-    const newCustomer = { name: order.customer, phone: customerPhone, address: customerAddress, email: "", taxNo: "", notes: "" };
-    const newId = await dbAdd("customers", newCustomer);
-    newCustomer.id = newId;
-    upsertLocalStore("customers", newCustomer);
-  }
 
   try {
+    const musteriUyari = await v52MusteriYaz(order.customer, customerPhone, customerAddress);
     if (idVal) {
       order.id = Number(idVal);
       await dbPut("orders", order);
-      showToast("Sipariş güncellendi.");
+      showToast("Sipariş güncellendi." + (musteriUyari ? " " + musteriUyari : ""));
     } else {
       order.createdAt = new Date().toISOString();
       order.id = await dbAdd("orders", order);
-      showToast("Sipariş kaydedildi.");
+      showToast("Sipariş kaydedildi." + (musteriUyari ? " " + musteriUyari : ""));
     }
 
     await applyPendingOrderPhoto(order.id);
@@ -5409,6 +5436,10 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
     orderFormDirty = false;
     closeAllModals();
     renderOrdersView();
+    if (idVal && v53Eski !== order.status) {
+      try { v32WaSor(order, order.status); } catch (_) {}
+      if (order.status === "İptal") { try { v33IptalSor(order); } catch (_) {} }
+    }
   } catch (e) {
     console.error("Sipariş kaydetme hatası:", e);
     showToast("Sipariş kaydedilemedi. Veritabanı bağlantısını kontrol et.");
@@ -5776,8 +5807,10 @@ function bindOrderEvents() {
       const orders = ids.map((id) => allOrders.find((o) => o.id === id)).filter(Boolean);
       if (!orders.length) return;
       if ((newStatus === "Teslim Edildi" || newStatus === "İptal") && !(await v32KisiSor(`Toplu durum: ${newStatus}`))) return;
+      if (newStatus === "Teslim Edildi" && !(await v53OdemeToplu(orders.filter((o) => o.status !== newStatus && o.status !== "SSH")))) return;
 
       let v105Atla = 0;
+      const degisen = [];   // v51: yalnızca durumu gerçekten değişenler kaydedilir
       for (const order of orders) {
         const oldStatus = order.status;
         if (oldStatus === newStatus) continue;
@@ -5785,6 +5818,7 @@ function bindOrderEvents() {
 
         if(newStatus === "Teslim Edildi" && oldStatus !== "Teslim Edildi"){ const p=getOrderPricing(order); order.description=withOrderMetadata(getOrderDescription(order),getShipmentType(order),p,getOrderConditions(order),todayISO()); }
         order.status = newStatus;
+        degisen.push(order);
       }
 
       rebuildDerivedIndexes();
@@ -5793,11 +5827,20 @@ function bindOrderEvents() {
       showToast(`${orders.length} sipariş güncelleniyor…`);
 
       try {
-        await Promise.all(orders.filter((o) => o.status === newStatus).map((o) => dbPut("orders", o)));
+        let kayit = degisen.length;
+        if (newStatus === "Teslim Edildi") await Promise.all(degisen.map((o) => dbPut("orders", o)));   // teslim notu her siparişte farklı
+        else if (degisen.length) kayit = await v51DurumToplu(degisen.map((o) => o.id), newStatus);
         document.getElementById("bulkStatusSelect").value = "";
-        showToast(`${orders.length - v105Atla} sipariş "${newStatus}" olarak güncellendi.${v105Atla ? ` ${v105Atla} SSH siparişi atlandı (SSH Aç / Kapat ile değişir).` : ""}`);
+        if (kayit < degisen.length) {
+          showToast(`${degisen.length - kayit} sipariş güncellenemedi; liste yenileniyor.`);
+          try { await reloadStore("orders"); renderOrdersView(); } catch (_) {}
+        } else {
+          showToast(`${orders.length - v105Atla} sipariş "${newStatus}" olarak güncellendi.${v105Atla ? ` ${v105Atla} SSH siparişi atlandı (SSH Aç / Kapat ile değişir).` : ""}`);
+          if (newStatus === "İptal") v53IptalStok(degisen);
+        }
       } catch (e) {
-        showToast("Toplu durum güncellemesi sırasında veritabanı hatası oluştu.");
+        showToast("Toplu durum güncellemesi sırasında veritabanı hatası oluştu; liste yenileniyor.");
+        try { await reloadStore("orders"); renderOrdersView(); } catch (_) {}
       }
     });
   });
@@ -6612,11 +6655,17 @@ function renderShipmentView() {
 
     try {
       await throttleApi();
-      const results=await Promise.all(affectedOrders.map((order)=>supa.from(TABLES.orders).update({description:nextDescriptions.get(order.id)}).eq("id",order.id).select(STORE_COLUMNS.orders).single()));
-      const failed=results.find((result)=>result.error);
-      if(failed) throw failed.error;
-      liveSend("orders", "UPDATE", results.map((result)=>result.data).filter(Boolean));
-      showToast(hidden ? "Sevkiyat grubu gizlendi." : "Sevkiyat grubu geri alındı.");
+      const results=await Promise.all(affectedOrders.map((order)=>supa.from(TABLES.orders).update({description:nextDescriptions.get(order.id)}).eq("id",order.id).select(STORE_COLUMNS.orders).single().then((r)=>r,(error)=>({error}))));
+      // v52: kaydedilenler yayınlanır; kaydedilemeyen siparişler ekranda eski haline döner
+      const ok=results.map((r)=>r&&!r.error&&r.data?r.data:null);
+      if(ok.some(Boolean)){ liveSend("orders", "UPDATE", ok.filter(Boolean)); upsertLocalStore("orders", ok.filter(Boolean).map((r)=>fromRow("orders",r))); }
+      const kalan=affectedOrders.filter((order,i)=>!ok[i]);
+      if(kalan.length){
+        kalan.forEach((order)=>{ const cur=allOrders.find((o)=>o.id===order.id); if(cur) cur.description=oldDescriptions.get(order.id); });
+        renderShipmentView();
+        showToast(kalan.length===affectedOrders.length ? "İşlem kaydedilemedi. Tekrar deneyin." : `${affectedOrders.length-kalan.length} sipariş kaydedildi, ${kalan.length} sipariş kaydedilemedi. Tekrar deneyin.`);
+      } else showToast(hidden ? "Sevkiyat grubu gizlendi." : "Sevkiyat grubu geri alındı.");
+      delete btn.dataset.busy;
     } catch(e) {
       affectedOrders.forEach((order)=>{ order.description=oldDescriptions.get(order.id); });
       renderShipmentView();
@@ -10665,6 +10714,52 @@ async function v33AlinanYukle() {
   return v33Alinan;
 }
 const v33Depodan = (o) => /DEPO \(STOK\)/i.test(String(o.supplier || ""));
+/* v53: toplu "Teslim Edildi" — kalan ödemesi olan teklifler tek pencerede gösterilir.
+   Teklif başına 1 istek; son 10 dakikada "yine de" denmiş teklif tekrar sorulmaz. */
+async function v53OdemeToplu(orders) {
+  if (!supa) return true;
+  const gr = new Map();
+  for (const o of orders || []) {
+    if (!o || o.teklifId == null) continue;
+    const b = v32OdemeBil.get(o.teklifId); if (b && Date.now() - b < 600000) continue;
+    const k = String(o.teklifId); if (!gr.has(k)) gr.set(k, { id: o.teklifId, orders: [] }); gr.get(k).orders.push(o);
+  }
+  if (!gr.size) return true;
+  const borclu = [];
+  for (const g of Array.from(gr.values()).slice(0, 100)) {
+    try {
+      const { data, error } = await supa.rpc("pronto_teklif_kalan", { p_teklif_id: String(g.id) });
+      if (!error && data && data.var && Number(data.kalan) > 0.005) borclu.push({ g, d: data });
+    } catch (_) {}
+  }
+  if (!borclu.length) return true;
+  return await new Promise((res) => {
+    const m = v98Ov(`<div class="modal-head"><h2>Teslim Edildi olarak işaretlensin mi?</h2><button class="icon-btn" data-x aria-label="Kapat">✕</button></div><div class="modal-body">
+      <div class="v98-warn" style="background:rgba(220,53,69,.08);border-color:rgba(220,53,69,.4)"><b style="font-size:15px">${borclu.length} müşterinin kalan ödemesi var</b>
+        <div class="v98-s" style="margin-top:4px">Ödemeler PRONTO Teklif'ten okunur. Teslimde tahsil ettiyseniz önce Teklif'e ödemeyi girin.</div></div>
+      ${borclu.map(({ g, d }) => `<div class="v98-card" style="margin-top:10px"><b>${escapeHtml(g.orders[0].customer || "")}</b>${d.no ? ` · Sipariş ${escapeHtml(d.no)}` : ""}<div class="v98-s">${g.orders.length} kalem seçili</div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:2px 16px;margin-top:6px;font-size:14px"><span>Toplam</span><b>${escapeHtml(v26Para(d.genel, d.doviz))}</b><span>Alınan</span><b>${escapeHtml(v26Para(d.alinan, d.doviz))}</b><span style="font-weight:800">Kalan</span><b style="color:#B02A37">${escapeHtml(v26Para(d.kalan, d.doviz))}</b></div></div>`).join("")}</div>
+      <div class="modal-foot"><button class="btn btn-ghost" data-x>Vazgeç</button><button class="btn btn-secondary" data-yine>Yine de teslim edildi</button></div>`);
+    let bitti = false; const son = (v) => { if (bitti) return; bitti = true; clearInterval(iv); if (v) borclu.forEach(({ g }) => v32OdemeBil.set(g.id, Date.now())); try { m.close(); } catch (_) {} res(v); };
+    const iv = setInterval(() => { if (!m.ov.isConnected) son(false); }, 250);
+    m.ov.addEventListener("click", (e) => { if (e.target.closest("[data-yine]")) son(true); else if (e.target.closest("[data-x]")) son(false); });
+  });
+}
+/* v53: toplu "İptal" — tedarikçiden malı gelenler tek listeden stoğa girilir (depodan karşılananlar listelenmez) */
+function v53IptalStok(list) {
+  if (typeof v27Yok !== "undefined" && v27Yok) return;
+  const L = (list || []).filter((o) => o && !v33Depodan(o));
+  if (!L.length) return;
+  if (L.length === 1) { v33IptalSor(L[0]); return; }
+  setTimeout(() => {
+    const m = v98Ov(`<div class="modal-head"><h2>${L.length} sipariş iptal edildi</h2><button class="icon-btn" data-x aria-label="Kapat">✕</button></div><div class="modal-body">
+      <p style="margin:0;font-size:15px"><b>Tedarikçiden malı gelen var mı?</b></p>
+      <p class="v98-s" style="margin:4px 0 12px">Malı gelenler için "Stoğa gir"e dokunun; depo stoğuna girilir. Gelmeyenler için bir şey yapmayın. Sonra da sipariş detayından girebilirsiniz.</p>
+      ${L.slice(0, 200).map((o) => `<div class="v98-card" style="display:flex;gap:10px;align-items:center;margin-bottom:8px"><div style="flex:1;min-width:0"><b>${escapeHtml(orderNo(o))} · ${escapeHtml(o.customer || "")}</b><div class="v98-s">${escapeHtml(o.product || "")} × ${escapeHtml(o.quantity)}${o.supplier ? " · " + escapeHtml(o.supplier) : ""}</div></div><button type="button" class="btn btn-secondary" data-stok="${Number(o.id)}">Stoğa gir</button></div>`).join("")}</div>
+      <div class="modal-foot"><button class="btn btn-primary" data-x>Bitti</button></div>`);
+    m.ov.addEventListener("click", (e) => { const b = e.target.closest("[data-stok]"); if (!b) return; const o = L.find((x) => x.id === Number(b.dataset.stok)); if (o) v33StogaAc(o); });
+  }, 500);
+}
 function v33IptalSor(order) {
   if (!order || v33Depodan(order) || typeof v27Yok !== "undefined" && v27Yok) return;
   setTimeout(() => {
