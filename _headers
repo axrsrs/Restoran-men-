@@ -29,3 +29,8 @@
 
 /pronto/teklif/adres/*
   Cache-Control: public, max-age=2592000
+
+# E-posta şablonu ve görselleri: arama motorlarına girmez
+/mail/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: public, max-age=604800
